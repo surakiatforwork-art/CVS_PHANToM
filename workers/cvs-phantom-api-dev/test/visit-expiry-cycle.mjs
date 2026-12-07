@@ -12,7 +12,7 @@ const hash=s=>createHash("sha256").update(s).digest("base64url").slice(0,32);
 const date=n=>bangkokCalendarDate(new Date(Date.now()-n*86400000));
 const store=(id,age)=>({id,name:"Store "+id,locationRaw:"13.7,100.5",account:"LAWSON",number:id,account_name:"Branch",noted:"do not change",route:"5",visited:true,lastVisitedDate:date(age)});
 const teams=[{teamId:"DB_GBKK4",name:"DB_GBKK4",stores:[store("01",5),store("02",3),store("03",2),store("04",0)]},{teamId:"OTHER_FIXTURE",name:"OTHER_FIXTURE",stores:[store("01",7)]}];
-const env={DB,SHEET_SYNC_SECRET:"test-only-sheet",BRIDGE_URL:"https://bridge.test",BRIDGE_SECRET:"test-only-bridge",SESSION_SECRET:"test-only-session",ADMIN_ACCESS_CODE:"test-only-admin",ENABLE_ADMIN_MUTATIONS:"1",ALLOWED_TEAMS:"DB_GBKK4,OTHER_FIXTURE",ALLOWED_REPORT_ACCOUNTS:"LAWSON",VISIT_EXPIRY_MODE:"ON",VISIT_EXPIRY_TEAM:"DB_GBKK4",VISIT_EXPIRY_DAYS:"3",VISIT_EXPIRY_BATCH_SIZE:"5"};
+const env={DB,DEV_API_TOKEN:"fixture-service-token",SHEET_SYNC_SECRET:"test-only-sheet",BRIDGE_URL:"https://bridge.test",BRIDGE_SECRET:"test-only-bridge",SESSION_SECRET:"test-only-session",ADMIN_ACCESS_CODE:"test-only-admin",ENABLE_ADMIN_MUTATIONS:"1",ALLOWED_TEAMS:"DB_GBKK4,OTHER_FIXTURE",ALLOWED_REPORT_ACCOUNTS:"LAWSON",VISIT_EXPIRY_MODE:"ON",VISIT_EXPIRY_TEAM:"DB_GBKK4",VISIT_EXPIRY_DAYS:"3",VISIT_EXPIRY_BATCH_SIZE:"5"};
 let capable=false,actions=[],expiryCount=0;
 const original=globalThis.fetch;
 globalThis.fetch=async (_url,opts)=>{
@@ -25,6 +25,14 @@ globalThis.fetch=async (_url,opts)=>{
    assert.ok(p);assert.equal(t.baseVersion,hash((p.visited?1:0)+"|"+p.lastVisitedDate));
    p.visited=false;return {id:p.id,status:"applied",visited:false,lastVisitedDate:p.lastVisitedDate,visitVersion:hash("0|"+p.lastVisitedDate)};
   })}),{status:200});
+ }
+ if(body.action==="markVisited"){
+  const t=body.params,p=teams[0].stores.find(s=>s.id===t.id);
+  assert.equal(t.sheet,"DB_GBKK4");
+  assert.equal(t.baseVersion,hash((p.visited?1:0)+"|"+p.lastVisitedDate));
+  p.visited=true;p.lastVisitedDate=date(0);
+  assert.equal(t.targetVersion,hash("1|"+p.lastVisitedDate));
+  return new Response(JSON.stringify({ok:true,visited:true,lastVisitedDate:p.lastVisitedDate,visitVersion:t.targetVersion}),{status:200});
  }
  throw Error("Unexpected bridge action "+body.action);
 };
@@ -46,5 +54,29 @@ try{
  const before=JSON.stringify(rows);
  const r3=await cycle();assert.equal(r3.visitExpiry.queued,0);assert.equal(expiryCount,1);
  assert.equal(JSON.stringify(db.prepare("SELECT * FROM stores ORDER BY team_id,store_id").all()),before);
- console.log("visit-expiry-cycle PASS: actual scheduled Worker + SQLite migrations + snapshot capability gate + batch projection + next-hour reconciliation + no unrelated store writes");
+ // Verify the real public API can revisit an expired store and the normal
+ // outbox projects it using the new reset version. No real data/network used.
+ const headers={authorization:"Bearer fixture-service-token","content-type":"application/json","Idempotency-Key":"fixture-revisit-01"};
+ const api=async(path,method="GET")=>{
+  const response=await worker.fetch(new Request("https://api.test"+path,{method,headers,...(method==="POST"?{body:"{}"}:{})}),env,{waitUntil(){}});
+  const body=await response.json();assert.equal(response.status,200,JSON.stringify(body));return body;
+ };
+ const path="/v1/teams/DB_GBKK4/stores";
+ const initial=await api(path);
+ assert.equal(initial.visited,2);assert.equal(initial.remaining,2);
+ assert.equal(initial.stores.find(x=>x.id==="01").visited,false);
+ assert.equal(initial.stores.find(x=>x.id==="01").visitExpiryDays,3);
+ const visited=await api(path+"/01/visits","POST");
+ assert.equal(visited.visited,true);assert.equal(visited.lastVisitedDate,date(0));
+ const retry=await api(path+"/01/visits","POST");assert.deepEqual(retry,visited);
+ const updated=await api(path);assert.equal(updated.visited,3);assert.equal(updated.remaining,1);
+ const r4=await cycle();
+ assert.equal(r4.visitExpiry.queued,0);assert.equal(r4.outbound.processed,1);
+ assert.equal(teams[0].stores[0].visited,true);assert.equal(teams[0].stores[0].lastVisitedDate,date(0));
+ const revisited=db.prepare("SELECT * FROM stores WHERE team_id='DB_GBKK4' AND store_id='01'").get();
+ assert.equal(revisited.visited,1);assert.equal(revisited.visit_version,revisited.sheet_visit_version);
+ assert.equal(revisited.noted,"do not change");
+ const r5=await cycle();assert.equal(r5.visitExpiry.queued,0);
+ assert.equal(expiryCount,1);
+ console.log("visit-expiry-cycle PASS: scheduled reset, next-hour reconciliation, real fixture API revisit/idempotency, normal projection, counters, no unrelated store writes");
 }finally{globalThis.fetch=original;db.close();}
