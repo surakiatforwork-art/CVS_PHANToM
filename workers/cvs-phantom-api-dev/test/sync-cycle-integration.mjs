@@ -103,13 +103,17 @@ try{
    body:JSON.stringify({force:false})
  }),{...dryEnv,DB:manualDry.DB},{waitUntil(){}});
  assert.equal(manualPilot.status,200);
- assert.equal((await manualPilot.json()).visitExpiry,undefined);
- assert.ok(!manualDry.sqls.some(sql=>sql.includes("s.last_visited_date, s.visit_version")));
+ const manualSummary=await manualPilot.json();
+ assert.equal(manualSummary.visitExpiry.mode,"DRY_RUN");
+ assert.equal(manualSummary.visitExpiry.eligible,1);
+ assert.equal(manualSummary.visitExpiry.teamId,"DB_GBKK4");
+ assert.equal(manualDry.sqls.filter(sql=>sql.includes("s.last_visited_date, s.visit_version")).length,1);
+ assert.ok(!manualDry.sqls.some(sql=>/UPDATE stores|INSERT INTO sync_outbox/.test(sql)));
  const failure=dbMock();
  globalThis.fetch=async()=>new Response(JSON.stringify({complete:false}),{status:200});
  await worker.scheduled({scheduledTime:Date.parse("2026-10-26T02:00:00Z")},{...dryEnv,DB:failure.DB},{waitUntil(p){waiting=p}});
  const failed=await waiting;
  assert.equal(failed.ok,false);
  assert.ok(!failure.sqls.some(sql=>sql.includes("s.last_visited_date, s.visit_version")));
- console.log("sync-cycle-integration: ok (scheduled + manual + history + no-op + scoped dry run + isolated observation failure + inbound failure + manual bypass)");
+ console.log("sync-cycle-integration: ok (scheduled + manual + history + no-op + scoped dry run + isolated observation failure + inbound failure + manual dry run)");
 }finally{globalThis.fetch=fetchOriginal}
