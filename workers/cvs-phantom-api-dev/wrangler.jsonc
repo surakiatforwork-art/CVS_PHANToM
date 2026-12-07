@@ -18,7 +18,7 @@
     "VISIT_EXPIRY_TEAM": "DB_GBKK4",
     "VISIT_EXPIRY_DAYS": "3",
     "VISIT_EXPIRY_BATCH_SIZE": "5",
-    "VISIT_EXPIRY_PILOT_BUDGET": "5"
+    "VISIT_EXPIRY_PILOT_BUDGET": "CONTINUOUS"
   },
   "d1_databases": [
     {

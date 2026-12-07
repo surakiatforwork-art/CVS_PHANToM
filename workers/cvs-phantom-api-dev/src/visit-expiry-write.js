@@ -1,11 +1,21 @@
 // Phase 2: bounded, per-store CAS writes; a single bridge call projects a prefix.
-import {expiryPolicy, VISIT_EXPIRY_SELECT, summarizeVisitExpiry, eligibleVisitRows, PILOT_TEAM} from "./visit-expiry.js";
+import {expiryPolicy, VISIT_EXPIRY_SELECT, summarizeVisitExpiry, eligibleVisitRows, supportedExpiryTeam} from "./visit-expiry.js";
 export const AUTO_ACTION="expireVisit";
 export const MAX_BATCH=8;
 const pending="('pending','error','processing')";
 const failFar="9999-12-31T23:59:59.999Z";
 const changes=r=>Number(r?.meta?.changes||0);
 const q=(db,sql,...args)=>db.prepare(sql).bind(...args);
+
+// Evaluate only after the normal fresh inbound reconciliation succeeds.
+// Require every member of the latest batch to have a completed projection
+// and a matching source shadow. A genuine later visit is not a stale revert.
+export async function verifyPreviousExpiryBatch(env,teamId){
+ const row=await q(env.DB,
+  "SELECT COUNT(*) AS n,COALESCE(SUM(CASE WHEN o.status='done' AND s.source_active=1 AND s.visit_version=s.sheet_visit_version AND ((s.visited=0 AND s.last_visited_date=json_extract(a.payload_json,'$.before.lastVisitedDate') AND s.visit_version=json_extract(a.payload_json,'$.after.visitVersion')) OR s.last_visited_date>json_extract(a.payload_json,'$.before.lastVisitedDate')) THEN 1 ELSE 0 END),0) AS verified FROM audit_events a LEFT JOIN stores s ON s.team_id=a.team_id AND s.store_id=a.store_id LEFT JOIN sync_outbox o ON o.team_id=a.team_id AND o.request_id=a.request_id AND o.action='expireVisit' WHERE a.team_id=? AND a.event_type='visit_expired' AND a.origin='scheduled_expiry' AND a.created_at=(SELECT MAX(created_at) FROM audit_events WHERE team_id=? AND event_type='visit_expired' AND origin='scheduled_expiry')",
+  teamId,teamId).first();
+ return {previousBatch:Number(row?.n||0),verified:Number(row?.verified||0)};
+}
 
 export async function queueExpiredVisits(env, now, hashVersion, bridgeReady) {
  const policy=expiryPolicy(env);
@@ -18,9 +28,14 @@ export async function queueExpiredVisits(env, now, hashVersion, bridgeReady) {
  if(busy)return {...summary,deferred:"OUTBOX_BUSY"};
  const dead=await q(env.DB,"SELECT 1 AS blocked FROM sync_outbox WHERE team_id=? AND action='expireVisit' AND status='dead' LIMIT 1",policy.teamId).first();
  if(dead)return {...summary,deferred:"EXPIRY_CONFLICT"};
- const count=await q(env.DB,"SELECT COUNT(*) AS n FROM audit_events WHERE team_id=? AND event_type='visit_expired' AND origin='scheduled_expiry'",policy.teamId).first();
- const remaining=Math.max(0,policy.budget-Number(count?.n||0));
- summary.pilotRemaining=remaining;
+ const count=policy.continuous?null:await q(env.DB,"SELECT COUNT(*) AS n FROM audit_events WHERE team_id=? AND event_type='visit_expired' AND origin='scheduled_expiry'",policy.teamId).first();
+ if(policy.continuous){
+  const check=await verifyPreviousExpiryBatch(env,policy.teamId);
+  Object.assign(summary,check,{continuous:true});
+  if(check.previousBatch!==check.verified)return {...summary,deferred:"PREVIOUS_BATCH_UNVERIFIED"};
+ }
+ const remaining=policy.continuous?policy.batchSize:Math.max(0,policy.budget-Number(count?.n||0));
+ summary.pilotRemaining=policy.continuous?null:remaining;
  if(!remaining)return {...summary,deferred:"PILOT_BUDGET_REACHED"};
  const targets=eligibleVisitRows(results,policy,now).slice(0,Math.min(policy.batchSize,remaining));
  const entries=[],at=now.toISOString();
@@ -49,7 +64,7 @@ export async function queueExpiredVisits(env, now, hashVersion, bridgeReady) {
     at,policy.teamId,ids)
   ]);
   summary.queued=changes(batch[0]);
-  summary.pilotRemaining=remaining-summary.queued;
+  summary.pilotRemaining=policy.continuous?null:remaining-summary.queued;
  }
  return summary;
 }
@@ -57,14 +72,15 @@ export async function queueExpiredVisits(env, now, hashVersion, bridgeReady) {
 export async function projectExpiryPrefix(env, first, due, forceDue, bridgeCall, hashVersion) {
  // OFF stops new writes but intentionally drains already-committed expiry work.
  // Never leapfrog a non-expiry job, a backoff, or a different team.
- if(first.team_id!==PILOT_TEAM)throw Error("EXPIRY_SCOPE_REJECTED");
+ const teamId=String(first.team_id||"");
+ if(!supportedExpiryTeam(teamId))throw Error("EXPIRY_SCOPE_REJECTED");
  const {results=[]}=await q(env.DB,
    "SELECT id,action,team_id,store_id,request_id,payload_json,attempt_count,next_attempt_at FROM sync_outbox WHERE status IN ('pending','error') ORDER BY id LIMIT ?",MAX_BATCH).all();
  const group=[];
  for(const job of results){
-  if(job.action!==AUTO_ACTION || job.team_id!==PILOT_TEAM || (!forceDue && String(job.next_attempt_at||"")>due))break;
+  if(job.action!==AUTO_ACTION || job.team_id!==teamId || (!forceDue && String(job.next_attempt_at||"")>due))break;
   let p;try{p=JSON.parse(job.payload_json);}catch{break;}
-  if(p.sheet!==PILOT_TEAM || p.id!==String(job.store_id) || !/^\d{4}-\d{2}-\d{2}$/.test(p.date) ||
+  if(p.sheet!==teamId || p.id!==String(job.store_id) || !/^\d{4}-\d{2}-\d{2}$/.test(p.date) ||
     p.baseVersion!==await hashVersion("1|"+p.date) || p.targetVersion!==await hashVersion("0|"+p.date))break;
   group.push({job,p});
  }
@@ -78,12 +94,12 @@ export async function projectExpiryPrefix(env, first, due, forceDue, bridgeCall,
  const active=group.filter(x=>claimed.has(Number(x.job.id)));
  if(!active.length)return {processed:0,stop:true};
  if(active.length!==group.length){
-  await q(env.DB,"UPDATE sync_outbox SET status='pending',updated_at=? WHERE status='processing' AND team_id=? AND action='expireVisit' AND id IN (SELECT value FROM json_each(?))",at,PILOT_TEAM,JSON.stringify(active.map(x=>x.job.id))).run();
+  await q(env.DB,"UPDATE sync_outbox SET status='pending',updated_at=? WHERE status='processing' AND team_id=? AND action='expireVisit' AND id IN (SELECT value FROM json_each(?))",at,teamId,JSON.stringify(active.map(x=>x.job.id))).run();
   return {processed:0,stop:true};
  }
  const requestId="expiry-batch:"+await hashVersion(active.map(x=>x.job.request_id).join("|"));
  try{
-  const reply=await bridgeCall(env,"expireVisitsBatch",{sheet:PILOT_TEAM,targets:active.map(x=>x.p)},requestId);
+  const reply=await bridgeCall(env,"expireVisitsBatch",{sheet:teamId,targets:active.map(x=>x.p)},requestId);
   if(!reply || reply.ok!==true || !Array.isArray(reply.results) || reply.results.length!==active.length)throw Error("EXPIRY_BRIDGE_REPLY_INVALID");
   const returned=new Map(reply.results.map(x=>[String(x.id),x]));
   const successes=[],conflicts=[];
@@ -106,8 +122,8 @@ export async function projectExpiryPrefix(env, first, due, forceDue, bridgeCall,
    // Advance only the Sheet shadow, including when a newer D1 visit is queued.
    statements.push(q(env.DB,
     "WITH targets AS (SELECT json_extract(value,'$.id') id,json_extract(value,'$.base') base,json_extract(value,'$.target') target FROM json_each(?)) UPDATE stores SET sheet_visit_version=(SELECT target FROM targets WHERE id=stores.store_id) WHERE team_id=? AND EXISTS(SELECT 1 FROM targets WHERE id=stores.store_id AND base=stores.sheet_visit_version)",
-    payload,PILOT_TEAM));
-   statements.push(q(env.DB,"UPDATE sync_outbox SET status='done',last_error=NULL,updated_at=? WHERE status='processing' AND team_id=? AND action='expireVisit' AND id IN (SELECT json_extract(value,'$.jobId') FROM json_each(?))",at,PILOT_TEAM,payload));
+    payload,teamId));
+   statements.push(q(env.DB,"UPDATE sync_outbox SET status='done',last_error=NULL,updated_at=? WHERE status='processing' AND team_id=? AND action='expireVisit' AND id IN (SELECT json_extract(value,'$.jobId') FROM json_each(?))",at,teamId,payload));
   }
   if(conflicts.length){
    const payload=JSON.stringify(conflicts);
@@ -115,9 +131,9 @@ export async function projectExpiryPrefix(env, first, due, forceDue, bridgeCall,
    // newer D1 visit. Preserve conflict jobs for review when values disagree.
    statements.push(q(env.DB,
     "WITH targets AS (SELECT json_extract(value,'$.id') id,json_extract(value,'$.base') base,json_extract(value,'$.target') target,json_extract(value,'$.visited') v,json_extract(value,'$.date') date,json_extract(value,'$.sourceVersion') version FROM json_each(?) WHERE json_extract(value,'$.verified')=1) UPDATE stores SET visited=(SELECT v FROM targets WHERE id=stores.store_id),last_visited_date=(SELECT date FROM targets WHERE id=stores.store_id),visit_version=(SELECT version FROM targets WHERE id=stores.store_id),sheet_visit_version=(SELECT version FROM targets WHERE id=stores.store_id),updated_at=? WHERE team_id=? AND source_active=1 AND EXISTS(SELECT 1 FROM targets WHERE id=stores.store_id AND target=stores.visit_version AND base=stores.sheet_visit_version)",
-    payload,at,PILOT_TEAM));
-   statements.push(q(env.DB,"UPDATE sync_outbox SET status='dead',last_error='EXPIRY_SOURCE_CONFLICT',next_attempt_at=?,updated_at=? WHERE status='processing' AND team_id=? AND action='expireVisit' AND id IN (SELECT json_extract(value,'$.jobId') FROM json_each(?))",failFar,at,PILOT_TEAM,payload));
-   statements.push(q(env.DB,"INSERT INTO audit_events(event_type,origin,team_id,store_id,request_id,payload_json,created_at) SELECT 'visit_expiry_conflict','scheduled_expiry',?,json_extract(value,'$.id'),json_extract(value,'$.requestId'),value,? FROM json_each(?)",PILOT_TEAM,at,payload));
+    payload,at,teamId));
+   statements.push(q(env.DB,"UPDATE sync_outbox SET status='dead',last_error='EXPIRY_SOURCE_CONFLICT',next_attempt_at=?,updated_at=? WHERE status='processing' AND team_id=? AND action='expireVisit' AND id IN (SELECT json_extract(value,'$.jobId') FROM json_each(?))",failFar,at,teamId,payload));
+   statements.push(q(env.DB,"INSERT INTO audit_events(event_type,origin,team_id,store_id,request_id,payload_json,created_at) SELECT 'visit_expiry_conflict','scheduled_expiry',?,json_extract(value,'$.id'),json_extract(value,'$.requestId'),value,? FROM json_each(?)",teamId,at,payload));
   }
   if(statements.length)await env.DB.batch(statements);
   const processed=successes.length;
@@ -125,7 +141,7 @@ export async function projectExpiryPrefix(env, first, due, forceDue, bridgeCall,
  }catch(error){
   const t=new Date(),iso=t.toISOString();
   await q(env.DB,"UPDATE sync_outbox SET status=CASE WHEN attempt_count+1>=3 THEN 'dead' ELSE 'error' END,attempt_count=attempt_count+1,last_error='EXPIRY_PROJECTION_FAILED',next_attempt_at=CASE WHEN attempt_count+1>=3 THEN ? ELSE ? END,updated_at=? WHERE status='processing' AND team_id=? AND action='expireVisit' AND id IN (SELECT value FROM json_each(?))",
-    failFar,new Date(t.getTime()+60000).toISOString(),iso,PILOT_TEAM,JSON.stringify(active.map(x=>x.job.id))).run();
+    failFar,new Date(t.getTime()+60000).toISOString(),iso,teamId,JSON.stringify(active.map(x=>x.job.id))).run();
   return {processed:0,stop:true};
  }
 }

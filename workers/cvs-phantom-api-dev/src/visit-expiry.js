@@ -1,6 +1,9 @@
 // Shared visit expiry policy and observation. This module only reads.
 const DAY_MS = 86400000;
 export const PILOT_TEAM = "DB_GBKK4";
+export const SUPPORTED_TEAMS = Object.freeze(["DB_GBKK4","DB_GBKK2","SME_CVS20"]);
+export function supportedExpiryTeam(team){return SUPPORTED_TEAMS.includes(team);}
+
 export const VISIT_EXPIRY_SELECT = [
  "SELECT s.store_id, s.last_visited_date, s.visit_version, s.sheet_visit_version,",
  "       EXISTS (SELECT 1 FROM sync_outbox o",
@@ -27,8 +30,10 @@ function dayNumber(value) {
 }
 export function expiryPolicy(env) {
   if (!["DRY_RUN","ON"].includes(env.VISIT_EXPIRY_MODE)) return null;
-  // Hard-scoped pilot: an absent or different team fails closed.
-  if (env.VISIT_EXPIRY_TEAM !== PILOT_TEAM) return null;
+  // Explicit single-sheet selection, constrained to the project allowlist.
+  const teamId=String(env.VISIT_EXPIRY_TEAM||"");
+  if(!supportedExpiryTeam(teamId))return null;
+  if(env.ALLOWED_TEAMS && !String(env.ALLOWED_TEAMS).split(",").map(x=>x.trim()).includes(teamId))return null;
   const raw=String(env.VISIT_EXPIRY_DAYS ?? "3");
   if (!/^\d+$/.test(raw)) return null;
   const days=Number(raw);
@@ -36,9 +41,11 @@ export function expiryPolicy(env) {
   const mode=env.VISIT_EXPIRY_MODE;
   const batchSize=Number(env.VISIT_EXPIRY_BATCH_SIZE ?? "5");
   if(mode==="ON" && (!Number.isInteger(batchSize) || batchSize<1 || batchSize>8))return null;
-  const budget=Number(env.VISIT_EXPIRY_PILOT_BUDGET ?? "5");
-  if(mode==="ON" && (!Number.isInteger(budget) || budget<1 || budget>5000))return null;
-  return {teamId:PILOT_TEAM,days,mode,batchSize,budget};
+  const rawBudget=String(env.VISIT_EXPIRY_PILOT_BUDGET ?? "5");
+  const continuous=rawBudget==="CONTINUOUS";
+  const budget=continuous?0:Number(rawBudget);
+  if(mode==="ON" && !continuous && (!Number.isInteger(budget) || budget<1 || budget>5000))return null;
+  return {teamId,days,mode,batchSize,budget,continuous};
 }
 export function summarizeVisitExpiry(rows, policy, now = new Date()) {
   const today=bangkokCalendarDate(now);

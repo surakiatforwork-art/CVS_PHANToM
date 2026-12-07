@@ -82,4 +82,23 @@ function fixture(){
  assert.equal(f.audit().length,5);
  f.db.close();
 }
+{
+ const f=fixture();
+ await queueExpiredVisits(f.env,now,hash,true);
+ const first=f.jobs()[0];
+ await projectExpiryPrefix(f.env,first,now.toISOString(),false,f.bridge,hash);
+ const continuous={...f.env,VISIT_EXPIRY_PILOT_BUDGET:"CONTINUOUS"};
+ const id=first.store_id;
+ // Simulate a stale upstream value returning during the next inbound.
+ f.db.prepare("UPDATE stores SET visited=1,visit_version=?,sheet_visit_version=? WHERE team_id=? AND store_id=?").run(base,base,scope,id);
+ const next=new Date(now.getTime()+3600000);
+ const blocked=await queueExpiredVisits(continuous,next,hash,true);
+ assert.equal(blocked.deferred,"PREVIOUS_BATCH_UNVERIFIED");assert.equal(blocked.previousBatch,5);assert.equal(blocked.verified,4);
+ assert.equal(f.audit().length,5);
+ f.db.prepare("UPDATE stores SET visited=0,visit_version=?,sheet_visit_version=? WHERE team_id=? AND store_id=?").run(target,target,scope,id);
+ const good=await queueExpiredVisits(continuous,next,hash,true);
+ assert.equal(good.verified,5);assert.equal(good.queued,5);assert.equal(f.audit().length,10);
+ assert.equal((await queueExpiredVisits(continuous,next,hash,true)).deferred,"OUTBOX_BUSY");
+ f.db.close();
+}
 console.log("visit-expiry-write PASS: real SQLite transaction/CAS, scope, cap, no busy queue, audit, newer D1/Sheet visits, batch, lost response and OFF drain");

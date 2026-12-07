@@ -51,7 +51,20 @@ try{
  assert.deepEqual(rows.map(x=>[x.team_id,x.store_id,x.visited]),[["DB_GBKK4","01",0],["DB_GBKK4","02",0],["DB_GBKK4","03",1],["DB_GBKK4","04",1],["OTHER_FIXTURE","01",1]]);
  assert.ok(rows.every(x=>x.visit_version===x.sheet_visit_version && x.noted==="do not change"&&x.route==="5"));
  assert.equal(db.prepare("SELECT COUNT(*) AS n FROM audit_events WHERE event_type='visit_expired' AND team_id='DB_GBKK4'").get().n,2);
- const before=JSON.stringify(rows);
+ // Continuous mode must verify the previous batch after an actual fresh
+ // snapshot. A stale Sheet reversal must block further automatic writes.
+ env.VISIT_EXPIRY_PILOT_BUDGET="CONTINUOUS";
+ teams[0].stores[0].visited=true;
+ const stale=await cycle();
+ assert.equal(stale.visitExpiry.deferred,"PREVIOUS_BATCH_UNVERIFIED",JSON.stringify(stale));
+ assert.equal(stale.visitExpiry.previousBatch,2);
+ assert.equal(stale.visitExpiry.verified,1);
+ assert.equal(expiryCount,1);
+ teams[0].stores[0].visited=false;
+ const restored=await cycle();
+ assert.equal(restored.visitExpiry.verified,2);
+ assert.equal(restored.visitExpiry.queued,0);
+ const before=JSON.stringify(db.prepare("SELECT * FROM stores ORDER BY team_id,store_id").all());
  const r3=await cycle();assert.equal(r3.visitExpiry.queued,0);assert.equal(expiryCount,1);
  assert.equal(JSON.stringify(db.prepare("SELECT * FROM stores ORDER BY team_id,store_id").all()),before);
  // Verify the real public API can revisit an expired store and the normal

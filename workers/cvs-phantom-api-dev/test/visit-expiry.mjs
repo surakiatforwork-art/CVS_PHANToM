@@ -4,10 +4,12 @@ import {readFileSync} from "node:fs";
 import {bangkokCalendarDate,expiryPolicy,observeVisitExpiry,summarizeVisitExpiry} from "../src/visit-expiry.js";
 const enabled={VISIT_EXPIRY_MODE:"DRY_RUN",VISIT_EXPIRY_TEAM:"DB_GBKK4",VISIT_EXPIRY_DAYS:"3"};
 assert.equal(expiryPolicy({...enabled,VISIT_EXPIRY_MODE:"ON"}).mode,"ON");
+assert.equal(expiryPolicy({...enabled,VISIT_EXPIRY_TEAM:"DB_GBKK2"}).teamId,"DB_GBKK2");
+assert.equal(expiryPolicy({...enabled,VISIT_EXPIRY_TEAM:"DB_GBKK2",ALLOWED_TEAMS:"DB_GBKK4"}),null);
 const policy=expiryPolicy(enabled), now=new Date("2026-12-09T17:00:00Z");
 assert.equal(bangkokCalendarDate(new Date("2026-12-09T16:59:59Z")),"2026-12-09");
 assert.equal(bangkokCalendarDate(now),"2026-12-10");
-for(const env of [{},{...enabled,VISIT_EXPIRY_MODE:"OFF"},{...enabled,VISIT_EXPIRY_MODE:"INVALID"},{...enabled,VISIT_EXPIRY_TEAM:"DB_GBKK2"},{...enabled,VISIT_EXPIRY_TEAM:"DB_GBKK4,DB_GBKK2"},{...enabled,VISIT_EXPIRY_DAYS:"0"},{...enabled,VISIT_EXPIRY_DAYS:"3.5"},{...enabled,VISIT_EXPIRY_DAYS:"31"}]){
+for(const env of [{},{...enabled,VISIT_EXPIRY_MODE:"OFF"},{...enabled,VISIT_EXPIRY_MODE:"INVALID"},{...enabled,VISIT_EXPIRY_TEAM:"UNKNOWN_TEAM"},{...enabled,VISIT_EXPIRY_TEAM:"DB_GBKK4,DB_GBKK2"},{...enabled,VISIT_EXPIRY_DAYS:"0"},{...enabled,VISIT_EXPIRY_DAYS:"3.5"},{...enabled,VISIT_EXPIRY_DAYS:"31"}]){
  assert.equal(expiryPolicy(env),null);assert.equal(await observeVisitExpiry({...env,DB:{prepare(){throw Error("must not query");}}},now),null);
 }
 const db=new DatabaseSync(":memory:");

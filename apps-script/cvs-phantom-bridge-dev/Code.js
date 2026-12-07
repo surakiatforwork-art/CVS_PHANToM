@@ -338,10 +338,10 @@ function markVisited_(sheetName, id, baseVersion) {
     lastVisitedDate:cLast ? today : '',visitVersion:targetVersion};
 }
 
-// Only the authorized pilot sheet. The signed caller supplies exact old/new
+// Only an explicitly supported project sheet. The signed caller supplies exact old/new
 // versions. Per-row compare-and-set is retry-safe even after a partial response.
 function expireVisitsBatch_(sheetName, targets) {
-  if (sheetName !== 'DB_GBKK4' || !Array.isArray(targets) || targets.length<1 || targets.length>8) {
+  if (!['DB_GBKK4','DB_GBKK2','SME_CVS20'].includes(sheetName) || !Array.isArray(targets) || targets.length<1 || targets.length>8) {
     return {ok:false,error:'EXPIRY_SCOPE_REJECTED'};
   }
   const today=Utilities.formatDate(new Date(),BRIDGE.TIMEZONE,'yyyy-MM-dd');
