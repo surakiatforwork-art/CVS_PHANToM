@@ -1,4 +1,4 @@
-// Phase 1: read-only visit expiry observation. No mutation path exists here.
+// Shared visit expiry policy and observation. This module only reads.
 const DAY_MS = 86400000;
 export const PILOT_TEAM = "DB_GBKK4";
 export const VISIT_EXPIRY_SELECT = [
@@ -6,7 +6,7 @@ export const VISIT_EXPIRY_SELECT = [
  "       EXISTS (SELECT 1 FROM sync_outbox o",
  "          WHERE o.team_id=s.team_id AND o.status<>'done'",
  "            AND (o.action='resetVisitedAll'",
- "              OR (o.action='markVisited' AND o.store_id=s.store_id))) AS blocked",
+ "              OR (o.action IN ('markVisited','expireVisit') AND o.store_id=s.store_id))) AS blocked",
  "  FROM stores s JOIN teams t ON t.team_id=s.team_id",
  " WHERE s.team_id=? AND t.active=1 AND s.source_active=1 AND s.visited=1",
  " ORDER BY s.store_id"
@@ -26,19 +26,24 @@ function dayNumber(value) {
   return ms/DAY_MS;
 }
 export function expiryPolicy(env) {
-  if (env.VISIT_EXPIRY_MODE !== "DRY_RUN") return null;
+  if (!["DRY_RUN","ON"].includes(env.VISIT_EXPIRY_MODE)) return null;
   // Hard-scoped pilot: an absent or different team fails closed.
   if (env.VISIT_EXPIRY_TEAM !== PILOT_TEAM) return null;
   const raw=String(env.VISIT_EXPIRY_DAYS ?? "3");
   if (!/^\d+$/.test(raw)) return null;
   const days=Number(raw);
   if (!Number.isSafeInteger(days) || days<1 || days>30) return null;
-  return {teamId:PILOT_TEAM,days};
+  const mode=env.VISIT_EXPIRY_MODE;
+  const batchSize=Number(env.VISIT_EXPIRY_BATCH_SIZE ?? "5");
+  if(mode==="ON" && (!Number.isInteger(batchSize) || batchSize<1 || batchSize>8))return null;
+  const budget=Number(env.VISIT_EXPIRY_PILOT_BUDGET ?? "5");
+  if(mode==="ON" && (!Number.isInteger(budget) || budget<1 || budget>5000))return null;
+  return {teamId:PILOT_TEAM,days,mode,batchSize,budget};
 }
 export function summarizeVisitExpiry(rows, policy, now = new Date()) {
   const today=bangkokCalendarDate(now);
   const todayDay=dayNumber(today);
-  const summary={mode:"DRY_RUN",teamId:policy.teamId,asOf:today,expiryDays:policy.days,
+  const summary={mode:policy.mode||"DRY_RUN",teamId:policy.teamId,asOf:today,expiryDays:policy.days,
     examined:0,eligible:0,notDue:0,invalidDate:0,futureDate:0,blocked:0,versionMismatch:0};
   for (const row of rows) {
     summary.examined++;
@@ -56,9 +61,17 @@ export function summarizeVisitExpiry(rows, policy, now = new Date()) {
   }
   return summary;
 }
+export function eligibleVisitRows(rows,policy,now=new Date()){
+  const today=dayNumber(bangkokCalendarDate(now));
+  return rows.filter(row=>{
+    const day=dayNumber(row.last_visited_date);
+    return day!==null && today-day>=policy.days && Number(row.blocked)===0 &&
+      row.visit_version && row.visit_version===row.sheet_visit_version;
+  });
+}
 export async function observeVisitExpiry(env, now = new Date()) {
   const policy=expiryPolicy(env);
-  if(!policy) return null;
+  if(!policy || policy.mode!=="DRY_RUN") return null;
   const {results=[]}=await env.DB.prepare(VISIT_EXPIRY_SELECT).bind(policy.teamId).all();
   return summarizeVisitExpiry(results,policy,now);
 }

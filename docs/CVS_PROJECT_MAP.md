@@ -166,3 +166,7 @@ flowchart TD
 ### Native contrast and configurable marker copy
 - Native-only header and bottom navigation use stronger distinct mint/teal surfaces; active tab has a subtle filled background. Glass/Classic palettes and layout remain unchanged.
 - Settings > ข้อมูลสำหรับคัดลอก uses three checkboxes, live preview and existing Save/Cancel. storeCopyFields in PT_GBKK4_SETTINGS_V1 defaults to all three true; at least one must be selected. The marker copy handler reads account, number and account_name separately, skips missing fields and never substitutes a composite display label. Report COPY is unchanged.
+
+### Visit expiry phases 2–4 (PHANToM DB_GBKK4 pilot)
+- New Worker modules: visit-expiry.js (policy/date/select), visit-expiry-write.js (bounded CAS transaction and batch projection). Hook only scheduled runSyncCycle after successful inbound and bridge capability check. Hard-scope DB_GBKK4, initial cumulative budget five, max batch five, pause on backlog/dead expiry, OFF drains existing. No migrations or new cron/public endpoint.
+- Bridge expireVisitsBatch: signed internal per-row CAS/readback. Audit and per-store outbox retained. Frontend Tools/visit-expiry-ui.js reads optional visitExpiryDays from real store payload; gray/stripe/blue based on actual visited and Bangkok date. Only local display preferences change; Report, cache and manual visit behavior otherwise unchanged.
