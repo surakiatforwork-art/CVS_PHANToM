@@ -12,7 +12,7 @@ const snapshotHash=createHash("sha256")
  .update(JSON.stringify({teams:sample.teams,reportConfigSets:sample.reportConfigSets}))
  .digest("base64url").slice(0,32);
 
-function dbMock(){
+function dbMock({failObservation=false}={}){
  const sqls=[];
  return {sqls,DB:{
    prepare(sql){
@@ -24,7 +24,15 @@ function dbMock(){
            return {payload_json:JSON.stringify({generatedAt:"2026-10-25T01:00:00.000Z",snapshotHash})};
          return null;
        },
-       async all(){sqls.push(sql);return {results:[]}},
+       async all(){
+         sqls.push(sql);
+         if(sql.includes("s.last_visited_date, s.visit_version")){
+           assert.deepEqual(this.args,["DB_GBKK4"]);
+           if(failObservation)throw Error("fixture observation unavailable");
+           return {results:[{store_id:"1",last_visited_date:"2000-01-01",visit_version:"v",sheet_visit_version:"v",blocked:0}]};
+         }
+         return {results:[]};
+       },
        async run(){sqls.push(sql);return {meta:{changes:1}}},
      };
      return st;
@@ -65,5 +73,43 @@ try{
  const response=await admin.json();
  assert.equal(response.ok,true);
  assert.equal(response.trigger,"manual");
- console.log("sync-cycle-integration: ok (scheduled + admin manual + history + no-op)");
+ // Run the exact scheduled hook with the pilot switched on, then simulate failure.
+ const dryEnv={...baseEnv,VISIT_EXPIRY_MODE:"DRY_RUN",VISIT_EXPIRY_TEAM:"DB_GBKK4",VISIT_EXPIRY_DAYS:"3"};
+ assert.ok(!d.sqls.some(sql=>sql.includes("s.last_visited_date, s.visit_version")));
+ for(const failObservation of [false,true]){
+   const pilot=dbMock({failObservation});
+   await worker.scheduled({scheduledTime:Date.parse("2026-10-26T02:00:00Z")},{...dryEnv,DB:pilot.DB},{waitUntil(p){waiting=p}});
+   const observed=await waiting;
+   assert.equal(observed.ok,true,JSON.stringify(observed));
+   assert.equal(observed.visitExpiry.mode,"DRY_RUN");
+   if(failObservation) assert.equal(observed.visitExpiry.error,"OBSERVATION_FAILED");
+   else {
+     assert.equal(observed.visitExpiry.eligible,1);
+     assert.equal(observed.visitExpiry.teamId,"DB_GBKK4");
+   }
+   assert.equal(pilot.sqls.filter(sql=>sql.includes("s.last_visited_date, s.visit_version")).length,1);
+   assert.ok(!pilot.sqls.some(sql=>/UPDATE stores|INSERT INTO sync_outbox/.test(sql)));
+   assert.ok(pilot.sqls.some(sql=>sql.includes("UPDATE sync_runs SET status='done'")));
+ }
+ const outside=dbMock();
+ await worker.scheduled({scheduledTime:Date.parse("2026-10-26T02:00:00Z")},{...dryEnv,VISIT_EXPIRY_TEAM:"OTHER_FIXTURE",DB:outside.DB},{waitUntil(p){waiting=p}});
+ const rejected=await waiting;
+ assert.equal(rejected.ok,true);
+ assert.equal(rejected.visitExpiry,undefined);
+ assert.ok(!outside.sqls.some(sql=>sql.includes("s.last_visited_date, s.visit_version")));
+ const manualDry=dbMock();
+ const manualPilot=await worker.fetch(new Request("https://api.test/internal/sync",{
+   method:"POST",headers:{"content-type":"application/json",authorization:"Bearer "+token},
+   body:JSON.stringify({force:false})
+ }),{...dryEnv,DB:manualDry.DB},{waitUntil(){}});
+ assert.equal(manualPilot.status,200);
+ assert.equal((await manualPilot.json()).visitExpiry,undefined);
+ assert.ok(!manualDry.sqls.some(sql=>sql.includes("s.last_visited_date, s.visit_version")));
+ const failure=dbMock();
+ globalThis.fetch=async()=>new Response(JSON.stringify({complete:false}),{status:200});
+ await worker.scheduled({scheduledTime:Date.parse("2026-10-26T02:00:00Z")},{...dryEnv,DB:failure.DB},{waitUntil(p){waiting=p}});
+ const failed=await waiting;
+ assert.equal(failed.ok,false);
+ assert.ok(!failure.sqls.some(sql=>sql.includes("s.last_visited_date, s.visit_version")));
+ console.log("sync-cycle-integration: ok (scheduled + manual + history + no-op + scoped dry run + isolated observation failure + inbound failure + manual bypass)");
 }finally{globalThis.fetch=fetchOriginal}

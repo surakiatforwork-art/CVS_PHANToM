@@ -1,0 +1,64 @@
+// Phase 1: read-only visit expiry observation. No mutation path exists here.
+const DAY_MS = 86400000;
+export const PILOT_TEAM = "DB_GBKK4";
+export const VISIT_EXPIRY_SELECT = [
+ "SELECT s.store_id, s.last_visited_date, s.visit_version, s.sheet_visit_version,",
+ "       EXISTS (SELECT 1 FROM sync_outbox o",
+ "          WHERE o.team_id=s.team_id AND o.status<>'done'",
+ "            AND (o.action='resetVisitedAll'",
+ "              OR (o.action='markVisited' AND o.store_id=s.store_id))) AS blocked",
+ "  FROM stores s JOIN teams t ON t.team_id=s.team_id",
+ " WHERE s.team_id=? AND t.active=1 AND s.source_active=1 AND s.visited=1",
+ " ORDER BY s.store_id"
+].join("\n");
+
+export function bangkokCalendarDate(now = new Date()) {
+  const parts = new Intl.DateTimeFormat("en-CA", {
+    timeZone:"Asia/Bangkok",year:"numeric",month:"2-digit",day:"2-digit"
+  }).formatToParts(now);
+  const p = Object.fromEntries(parts.map(x=>[x.type,x.value]));
+  return p.year+"-"+p.month+"-"+p.day;
+}
+function dayNumber(value) {
+  if (typeof value !== "string" || !/^\d{4}-\d{2}-\d{2}$/.test(value)) return null;
+  const ms=Date.parse(value+"T00:00:00.000Z");
+  if (!Number.isFinite(ms) || new Date(ms).toISOString().slice(0,10)!==value) return null;
+  return ms/DAY_MS;
+}
+export function expiryPolicy(env) {
+  if (env.VISIT_EXPIRY_MODE !== "DRY_RUN") return null;
+  // Hard-scoped pilot: an absent or different team fails closed.
+  if (env.VISIT_EXPIRY_TEAM !== PILOT_TEAM) return null;
+  const raw=String(env.VISIT_EXPIRY_DAYS ?? "3");
+  if (!/^\d+$/.test(raw)) return null;
+  const days=Number(raw);
+  if (!Number.isSafeInteger(days) || days<1 || days>30) return null;
+  return {teamId:PILOT_TEAM,days};
+}
+export function summarizeVisitExpiry(rows, policy, now = new Date()) {
+  const today=bangkokCalendarDate(now);
+  const todayDay=dayNumber(today);
+  const summary={mode:"DRY_RUN",teamId:policy.teamId,asOf:today,expiryDays:policy.days,
+    examined:0,eligible:0,notDue:0,invalidDate:0,futureDate:0,blocked:0,versionMismatch:0};
+  for (const row of rows) {
+    summary.examined++;
+    const day=dayNumber(row.last_visited_date);
+    if(day===null){summary.invalidDate++;continue;}
+    const age=todayDay-day;
+    if(age<0){summary.futureDate++;continue;}
+    if(age<policy.days){summary.notDue++;continue;}
+    if(Number(row.blocked)!==0){summary.blocked++;continue;}
+    // A divergence could represent a write not yet projected to Sheets.
+    if(!row.visit_version || row.visit_version!==row.sheet_visit_version){
+      summary.versionMismatch++;continue;
+    }
+    summary.eligible++;
+  }
+  return summary;
+}
+export async function observeVisitExpiry(env, now = new Date()) {
+  const policy=expiryPolicy(env);
+  if(!policy) return null;
+  const {results=[]}=await env.DB.prepare(VISIT_EXPIRY_SELECT).bind(policy.teamId).all();
+  return summarizeVisitExpiry(results,policy,now);
+}

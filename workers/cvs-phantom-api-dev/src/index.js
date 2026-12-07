@@ -1,3 +1,5 @@
+import { observeVisitExpiry } from "./visit-expiry.js";
+
 const JSON_HEADERS = {
   "content-type": "application/json; charset=utf-8",
   "cache-control": "no-store",
@@ -920,6 +922,16 @@ async function runSyncCycle(env, trigger = "scheduled", force = false) {
       if (!inbound || inbound.ok !== true) {
         throw new Error(inbound?.error || "SHEET_PULL_FAILED");
       }
+      let visitExpiry = null;
+      if (trigger === "scheduled" && env.VISIT_EXPIRY_MODE === "DRY_RUN") {
+        try {
+          visitExpiry = await observeVisitExpiry(env);
+        } catch (error) {
+          // Observation must never interrupt normal inbound/outbound sync.
+          visitExpiry = {mode:"DRY_RUN",error:"OBSERVATION_FAILED"};
+          console.warn("Visit expiry observation failed");
+        }
+      }
       const fixedBefore = await reconcileReportConfigConflicts(env);
       // Bound bridge calls (including redirects and readback) to fit free-tier subrequest limits.
       const outbound = await processOutbox(env, 3, trigger === "manual");
@@ -951,6 +963,7 @@ async function runSyncCycle(env, trigger = "scheduled", force = false) {
         pending:Number(counts.pending || 0)+Number(counts.error || 0),
         conflicts:Number(counts.dead || 0),
         reportConfigLww,
+        ...(visitExpiry ? {visitExpiry} : {}),
       };
       await env.DB.prepare(
         "UPDATE sync_runs SET status='done',finished_at=?,summary_json=? WHERE id=?"
