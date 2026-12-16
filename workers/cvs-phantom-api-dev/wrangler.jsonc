@@ -5,6 +5,8 @@
   "compatibility_date": "2026-09-30",
   "workers_dev": true,
   "vars": {
+    "TEAM_DISCOVERY_MODE": "DYNAMIC",
+    "TEAM_SPREADSHEET_ID": "1RfS0dx_tc1ipHJHZFljHKfZjAL8zrCum9tARKHYOUk0",
     "ENVIRONMENT": "production",
     "BRIDGE_TIMEOUT_MS": "45000",
     "SHEET_PULL_INTERVAL_MIN": "60",
